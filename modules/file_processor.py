@@ -242,12 +242,13 @@ class XerFile:
         DG.add_edges_from(edge_list)
         cycles = list(nx.simple_cycles(DG))
         loopsid=[]
-        df_task.set_index('task_id', drop=False, inplace=True)
+        # Работаем с копией, чтобы не менять исходный DataFrame TASK во всем приложении.
+        task_df = self.data3['TASK'].set_index('task_id', drop=False)
         for i in cycles:
             print(i)
             a=[]
             for y in i:
-                a.append(df_task.loc[str(y)]['task_code'])
+                a.append(task_df.loc[str(y)]['task_code'])
                 #print (y)
             loopsid.append(a)
             print(a)
