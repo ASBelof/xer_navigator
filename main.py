@@ -1,17 +1,33 @@
 # НЕОБХОДИМА ДОРАБОТКА:
 
+import os
+import sys
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QStatusBar, QMessageBox, QFileDialog,
-    QMenuBar, QMenu, QLineEdit, QPushButton, QDialog
+    QMenuBar, QMenu, QDialog, QProgressDialog
 )
 from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QKeySequence, QShortcut, QAction
+from PySide6.QtGui import QKeySequence, QShortcut, QAction, QIcon
 
 # Импорты из наших модулей
 from modules import TablesTab, WorksTab, XerFile, open_file
 from utils import validate_xer_file, format_file_size, format_number, format_rows_count
+
+
+def resource_path(relative_path: str) -> str:
+    """
+    Возвращает абсолютный путь к ресурсу (например, иконке).
+
+    Работает как при обычном запуске из исходников,
+    так и в собранном через PyInstaller приложении.
+    """
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
+
+
+ICON_PATH = resource_path("icon.png")
 
 
 class TabbedApp(QMainWindow):
@@ -35,6 +51,7 @@ class TabbedApp(QMainWindow):
         """
         super().__init__()
         self.setWindowTitle("XER File Analyzer")
+        self.setWindowIcon(QIcon(ICON_PATH))
         self.setGeometry(100, 100, 1400, 900)
         
         # Инициализируем парсер и компоненты GUI
@@ -112,6 +129,11 @@ class TabbedApp(QMainWindow):
         cut_by_ids_action.triggered.connect(self.cut_by_ids)
         service_menu.addAction(cut_by_ids_action)
 
+        # Сохранить xer-файл по фильтру
+        save_by_filter_action = QAction("Сохранить xer-файл по фильтру", self)
+        save_by_filter_action.triggered.connect(self.save_xer_by_filter)
+        service_menu.addAction(save_by_filter_action)
+
         # Поиск петель
         find_loops_action = QAction("Поиск петель", self)
         find_loops_action.triggered.connect(self.loops)
@@ -139,19 +161,6 @@ class TabbedApp(QMainWindow):
         main_layout = QVBoxLayout(central_widget)
         main_layout.setContentsMargins(10, 10, 10, 10)
 
-        # Панель поиска по идентификатору (task_code)
-        search_layout = QHBoxLayout()
-        search_label = QLabel("Поиск по идентификатору (task_code):")
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Введите идентификатор работы...")
-        self.search_button = QPushButton("Найти")
-        self.search_button.clicked.connect(self.search_task_by_code)
-        self.search_input.returnPressed.connect(self.search_task_by_code)
-        search_layout.addWidget(search_label)
-        search_layout.addWidget(self.search_input)
-        search_layout.addWidget(self.search_button)
-        main_layout.addLayout(search_layout)
-        
         # Создаем TabWidget
         self.tab_widget = QTabWidget()
         main_layout.addWidget(self.tab_widget)
@@ -189,9 +198,20 @@ class TabbedApp(QMainWindow):
         )
         
         if file_path:
+            progress = QProgressDialog("Загрузка XER файла...", None, 0, 100, self)
+            progress.setWindowTitle("Пожалуйста, подождите")
+            progress.setCancelButton(None)
+            progress.setMinimumDuration(0)
+            progress.setValue(0)
+            progress.show()
+            QApplication.processEvents()
             try:
                 # Проверяем, что это действительно XER файл
+                progress.setLabelText("Проверка формата файла...")
+                progress.setValue(15)
+                QApplication.processEvents()
                 if not validate_xer_file(file_path):
+                    progress.close()
                     QMessageBox.critical(
                         self,
                         "Ошибка",
@@ -199,13 +219,32 @@ class TabbedApp(QMainWindow):
                     )
                     return
                 
+                progress.setLabelText("Чтение и разбор XER файла...")
+                progress.setValue(45)
+                QApplication.processEvents()
                 self.xer_file = open_file(file_path)
+
+                progress.setLabelText("Подготовка вкладок...")
+                progress.setValue(65)
+                QApplication.processEvents()
+                self.tables_tab.set_file_processor(self.xer_file)
                 self.works_tab_pd.file_processor = self.xer_file
+
+                progress.setLabelText("Построение дерева работ...")
+                progress.setValue(80)
+                QApplication.processEvents()
                 self.works_tab_pd.build_wbs_tree()
+
+                progress.setLabelText("Загрузка списка таблиц...")
+                progress.setValue(92)
+                QApplication.processEvents()
                 self.tables_tab.update_tables_list(self.xer_file.get_table_list())
                 #self.loops() # проверка петель при открытии файла
+                progress.setValue(100)
+                progress.close()
 
             except Exception as e:
+                progress.close()
                 QMessageBox.critical(
                     self,
                     "Ошибка",
@@ -228,7 +267,7 @@ class TabbedApp(QMainWindow):
         """
         # QMessageBox.information(self, "Информация", "Эта функция ещё в разработке")
 
-        if not self.xer_file.file_path:
+        if not self.xer_file or not self.xer_file.file_path:
             QMessageBox.information(self, "Внимание", "Сначала откройте XER-файл")
             return
 
@@ -246,8 +285,17 @@ class TabbedApp(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Не удалось сохранить файл")
 
     def loops(self):
-        # Сохраняем файл
-        if self.xer_file.find_loops() == []:
+        if not self.xer_file:
+            QMessageBox.information(self, "Внимание", "Сначала откройте XER-файл")
+            return
+
+        try:
+            found_loops = self.xer_file.find_loops()
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Ошибка при поиске петель: {str(e)}")
+            return
+
+        if not found_loops:
             QMessageBox.information(self, "Успех", "Выбранный проект не содержит петель")
         else:
             QMessageBox.warning(self, "Внимание", "В проекте имеются петли!")
@@ -298,18 +346,62 @@ class TabbedApp(QMainWindow):
                 print('Вызов функции extract')
                 cutted_xer = self.xer_file.extract(file_path)
                 print('Пробую сохранить файл')
-                cutted_xer.save_xer_d3()
-                QMessageBox.information(
-                    self,
-                    "XER-файл сохранен",
-                    f"XER-файл сохранен"
-                )
+                if cutted_xer.save_xer_d3():
+                    QMessageBox.information(
+                        self,
+                        "XER-файл сохранен",
+                        "XER-файл сохранен"
+                    )
             except Exception as e:
                 QMessageBox.critical(
                     self,
                     "Ошибка",
-                    f"Ошибка при открытии файла: {str(e)}"
+                    f"Ошибка при усечении файла: {str(e)}"
                 )
+
+    def save_xer_by_filter(self):
+        """
+        Сохраняет xer-файл, состоящий только из работ, прошедших активный фильтр.
+
+        Список отфильтрованных работ передается в ту же функцию усечения
+        (XerFile.extract_by_codes), что используется в "Усечь по перечню ID".
+        """
+        if not self.xer_file:
+            QMessageBox.information(
+                self,
+                "XER-файл не открыт",
+                "Для выполнения функции откройте XER-файл!"
+            )
+            return
+
+        filtered_ids = self.works_tab_pd.get_filtered_task_ids()
+        if not filtered_ids:
+            QMessageBox.information(
+                self,
+                "Внимание",
+                "Для выполнения данной функции выберите фильтры"
+            )
+            return
+
+        try:
+            task_df = self.xer_file.get_table_data('TASK')
+            task_codes = (
+                task_df.loc[task_df['task_id'].astype(str).isin(filtered_ids), 'task_code']
+                .astype(str).str.strip().tolist()
+            )
+            cutted_xer = self.xer_file.extract_by_codes(task_codes)
+            if cutted_xer.save_xer_d3():
+                QMessageBox.information(
+                    self,
+                    "XER-файл сохранен",
+                    "XER-файл сохранен"
+                )
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                "Ошибка",
+                f"Ошибка при сохранении файла по фильтру: {str(e)}"
+            )
 
     def setup_status_bar(self):
         """
@@ -334,52 +426,57 @@ class TabbedApp(QMainWindow):
         """
         if self.xer_file:
             self.tables_tab.clear_data()
-            self.xer_file.close()
+            self.tables_tab.set_file_processor(None)
             self.works_tab_pd.clear_data()
+            self.works_tab_pd.file_processor = None
+            self.xer_file.close()
+            # Сбрасываем ссылку, чтобы остальные действия видели, что файл не открыт
+            self.xer_file = None
             self.statusBar().showMessage("Файл закрыт. Готов к загрузке нового файла.")
 
     def export_to_xlsx(self):
         """
-        Подготавливает функционал для экспорта данных в Excel.
+        Экспортирует выбранные на вкладке "Таблицы" таблицы в xlsx-файл.
 
-        Note:
-            В текущей реализации отображает уведомление о том,
-            что функция находится в разработке.
+        Process:
+        1. Проверяет наличие открытого файла и выбранных таблиц
+        2. Запрашивает путь сохранения (по умолчанию - рядом с xer-файлом)
+        3. Экспортирует таблицы через XerFile.export_to_xlsx
         """
         if not self.xer_file:
             QMessageBox.warning(self, "Внимание", "Сначала откройте xer-файл")
             return
 
-        # Здесь будет логика экспорта
-        QMessageBox.information(self, "Инфо", "Функция экспорта в разработке")
-
-    def search_task_by_code(self):
-        """
-        Поиск и переход к задаче по идентификатору (task_code) из главного окна.
-        """
-        if not self.xer_file:
-            QMessageBox.information(self, "Внимание", "Сначала откройте XER-файл")
+        selected_tables = self.tables_tab.get_selected_tables()
+        if not selected_tables:
+            QMessageBox.information(self, "Внимание", "Выберите хотя бы одну таблицу для экспорта")
             return
 
-        task_code = self.search_input.text().strip()
-        if not task_code:
-            QMessageBox.information(self, "Информация", "Введите идентификатор работы (task_code)")
+        default_path = ""
+        if self.xer_file.file_path:
+            default_path = os.path.splitext(self.xer_file.file_path)[0] + ".xlsx"
+
+        path_to_excel, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспорт в xlsx",
+            default_path,
+            "Excel files (*.xlsx)"
+        )
+        if not path_to_excel:
             return
+        if not path_to_excel.lower().endswith(".xlsx"):
+            path_to_excel += ".xlsx"
 
-        # Переключаемся на вкладку "Работы"
-        index = self.tab_widget.indexOf(self.workspd_widget)
-        if index != -1:
-            self.tab_widget.setCurrentIndex(index)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.xer_file.export_to_xlsx(selected_tables, path_to_excel)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Ошибка", f"Не удалось выполнить экспорт: {str(e)}")
+            return
+        QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "Успех", f"Данные экспортированы в файл:\n{path_to_excel}")
 
-        # Выполняем поиск в дереве работ
-        found = self.works_tab_pd.navigate_to_task_by_code(task_code)
-        if not found:
-            QMessageBox.information(
-                self,
-                "Информация",
-                f"Работа с идентификатором '{task_code}' не найдена"
-            )
-        
     def show_gantt_chart(self):
         """
         Отображает диаграмму Ганта.
@@ -413,6 +510,18 @@ def main():
     """Основная функция приложения"""
     app = QApplication([])
     app.setApplicationName("XER File Analyzer")
+    app.setWindowIcon(QIcon(ICON_PATH))
+
+    # Windows: отдельный AppUserModelID, чтобы в панели задач отображалась
+    # иконка приложения, а не иконка python.exe
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "xer_file_analyzer.app"
+            )
+        except Exception:
+            pass
     
     window = TabbedApp()
     window.show()

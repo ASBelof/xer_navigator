@@ -10,15 +10,19 @@ Classes:
     WorksTab: Управляет вкладкой с деревом работ и связями между ними
 """
 
+import re
+
 import pandas as pd
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QSplitter,
-    QGroupBox, QAbstractItemView, QDialog, QFormLayout, QLineEdit
+    QGroupBox, QAbstractItemView, QDialog, QFormLayout, QLineEdit,
+    QTableWidget, QTableWidgetItem, QApplication, QProgressDialog,
+    QTabWidget, QMenu
 )
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from typing import List, Tuple, Dict, Set, Any
 from utils.helpers import format_rows_count
 
@@ -31,6 +35,47 @@ class CheckboxTreeWidgetItem(QTreeWidgetItem):
         self.table_name = table_name
         self.setFlags(self.flags() | Qt.ItemIsUserCheckable)
         self.setCheckState(0, Qt.Checked)
+
+
+_DATE_RE = re.compile(r'^(\d{2})\.(\d{2})\.(\d{4})$')
+
+
+def _date_sort_key(text: str):
+    """
+    Преобразует строку вида ДД.ММ.ГГГГ в кортеж (ГГГГ, ММ, ДД) для сортировки.
+    Пустая строка -> (0, 0, 0). Если формат не распознан - возвращает None.
+    """
+    text = (text or "").strip()
+    if not text:
+        return (0, 0, 0)
+    match = _DATE_RE.match(text)
+    if not match:
+        return None
+    day, month, year = match.groups()
+    return (int(year), int(month), int(day))
+
+
+class SortableTreeWidgetItem(QTreeWidgetItem):
+    """
+    Элемент дерева, который при сортировке сравнивает даты формата ДД.ММ.ГГГГ
+    как даты, а не как строки. Остальные значения сравниваются как обычно.
+    """
+
+    def __lt__(self, other):
+        tree = self.treeWidget()
+        column = tree.sortColumn() if tree is not None else 0
+
+        left_text = self.text(column)
+        right_text = other.text(column)
+
+        left_key = _date_sort_key(left_text)
+        right_key = _date_sort_key(right_text)
+        # Сравниваем как даты, только если оба значения - даты (или пустые)
+        # и хотя бы одно из них - реальная дата
+        if left_key is not None and right_key is not None and (left_key != (0, 0, 0) or right_key != (0, 0, 0)):
+            return left_key < right_key
+
+        return left_text < right_text
 
 
 class TablesTab:
@@ -52,7 +97,11 @@ class TablesTab:
             parent_widget (QWidget): Родительский виджет для размещения вкладки
         """
         self.parent_widget = parent_widget
+        self.file_processor = None
         self.tree = None
+        self.table_preview = None
+        self.table_search_input = None
+        self.current_table_df = pd.DataFrame()
         self.checkboxes = {}  # Словарь для хранения элементов
         self.selected_tables = set()  # Множество выбранных таблиц
         self.setup_ui()
@@ -64,29 +113,67 @@ class TablesTab:
         layout = QVBoxLayout(self.parent_widget)
         layout.setContentsMargins(10, 10, 10, 10)
         
-        # Заголовок
+        # Главный splitter: левая и правая части
+        main_splitter = QSplitter(Qt.Horizontal)
+        layout.addWidget(main_splitter)
+
+        # Левая часть (текущий функционал)
+        left_widget = QWidget()
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
         title_label = QLabel("Таблицы xer-файла")
         title_font = QFont()
         title_font.setPointSize(16)
         title_font.setBold(True)
         title_label.setFont(title_font)
-        layout.addWidget(title_label)
+        left_layout.addWidget(title_label)
 
-        # Описание
         desc_label = QLabel("Выберите таблицы для сохранения в XER-файл")
         desc_label.setStyleSheet("color: gray;")
-        layout.addWidget(desc_label)
+        left_layout.addWidget(desc_label)
 
-        # Кнопки управления выбором
-        self.setup_selection_controls(layout)
+        self.setup_selection_controls(left_layout)
+        self.create_tables_treeview(left_layout)
 
-        # Создаем таблицу для отображения списка таблиц
-        self.create_tables_treeview(layout)
-
-        # Статус загрузки
         self.status_label = QLabel("XER-файл не загружен. Выберите 'Файл → Открыть xer-файл'")
         self.status_label.setStyleSheet("color: blue;")
-        layout.addWidget(self.status_label)
+        left_layout.addWidget(self.status_label)
+
+        main_splitter.addWidget(left_widget)
+
+        # Правая часть (содержимое выбранной таблицы)
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        right_title = QLabel("Содержимое таблицы")
+        right_title_font = QFont()
+        right_title_font.setPointSize(14)
+        right_title_font.setBold(True)
+        right_title.setFont(right_title_font)
+        right_layout.addWidget(right_title)
+
+        self.table_search_input = QLineEdit()
+        self.table_search_input.setPlaceholderText("Поиск по содержимому таблицы...")
+        self.table_search_input.textChanged.connect(self.filter_table_data)
+        right_layout.addWidget(self.table_search_input)
+
+        self.table_preview = QTableWidget()
+        self.table_preview.setSortingEnabled(True)
+        self.table_preview.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table_preview.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.table_preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        right_layout.addWidget(self.table_preview)
+        self.copy_shortcut = QShortcut(QKeySequence("Ctrl+C"), self.table_preview)
+        self.copy_shortcut.activated.connect(self.copy_selected_table_cells)
+
+        right_hint = QLabel("Выберите таблицу слева для просмотра. Сортировка: клик по заголовку. Копирование: Ctrl+C")
+        right_hint.setStyleSheet("color: gray;")
+        right_layout.addWidget(right_hint)
+
+        main_splitter.addWidget(right_widget)
+        main_splitter.setSizes([450, 950])
 
     def setup_selection_controls(self, parent_layout):
         """
@@ -124,6 +211,9 @@ class TablesTab:
         self.tree.header().setDefaultAlignment(Qt.AlignCenter)
         # Включаем сортировку по клику на заголовок
         self.tree.setSortingEnabled(True)
+        self.tree.itemSelectionChanged.connect(self.on_table_selected)
+        # Сигнал подключается один раз здесь, а не при каждой загрузке файла
+        self.tree.itemChanged.connect(self.on_tree_item_changed)
         
         parent_layout.addWidget(self.tree)
 
@@ -134,10 +224,151 @@ class TablesTab:
         if column == 0 and hasattr(item, 'table_name'):
             table_name = item.table_name
             if item.checkState(0) == Qt.Checked:
-                    self.selected_tables.add(table_name)
+                self.selected_tables.add(table_name)
             else:
                 self.selected_tables.discard(table_name)
-                self.update_selection_label()
+            self.update_selection_label()
+
+    def set_file_processor(self, file_processor):
+        """
+        Устанавливает объект XerFile для доступа к DataFrame в data3.
+        """
+        self.file_processor = file_processor
+
+    def on_table_selected(self):
+        """
+        При выборе таблицы в левой части показывает ее содержимое в правой.
+        """
+        selected_items = self.tree.selectedItems()
+        if not selected_items:
+            return
+
+        item = selected_items[0]
+        table_name = item.text(1)
+        if not table_name:
+            return
+
+        self.display_table_data(table_name)
+
+    def display_table_data(self, table_name: str):
+        """
+        Отображает содержимое выбранной таблицы из data3 в правой части.
+        """
+        if not self.file_processor:
+            return
+        if table_name not in self.file_processor.data3:
+            return
+
+        progress = QProgressDialog(
+            f"Загрузка содержимого таблицы: {table_name}",
+            None,
+            0,
+            100,
+            self.parent_widget
+        )
+        progress.setWindowTitle("Загрузка таблицы")
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        progress.show()
+        QApplication.processEvents()
+
+        df = self.file_processor.get_table_data(table_name).copy()
+        progress.setValue(25)
+        QApplication.processEvents()
+
+        # Избегаем дублирования индекс-колонок в отображении
+        if "index" in df.columns:
+            df = df.drop(columns=["index"])
+        progress.setValue(35)
+        QApplication.processEvents()
+
+        self.current_table_df = df
+        self._fill_table_preview(df, progress)
+        progress.setValue(100)
+        progress.close()
+
+    def _fill_table_preview(self, df: pd.DataFrame, progress: QProgressDialog = None):
+        """
+        Заполняет правую таблицу данными DataFrame.
+        """
+        # На время заполнения сортировку нужно отключить: иначе после каждого
+        # setItem строки переставляются и данные перемешиваются
+        self.table_preview.setSortingEnabled(False)
+        self.table_preview.clear()
+        if df is None or df.empty:
+            self.table_preview.setRowCount(0)
+            self.table_preview.setColumnCount(0)
+            self.table_preview.setSortingEnabled(True)
+            return
+
+        columns = [str(col) for col in df.columns]
+        self.table_preview.setColumnCount(len(columns))
+        self.table_preview.setHorizontalHeaderLabels(columns)
+        self.table_preview.setRowCount(len(df))
+
+        total_rows = len(df)
+        for row_idx, (_, row) in enumerate(df.iterrows()):
+            for col_idx, col_name in enumerate(df.columns):
+                value = row[col_name]
+                text = "" if pd.isna(value) else str(value)
+                self.table_preview.setItem(row_idx, col_idx, QTableWidgetItem(text))
+
+            if progress and total_rows > 0 and (row_idx % 200 == 0 or row_idx == total_rows - 1):
+                value = 35 + int((row_idx + 1) / total_rows * 60)
+                progress.setValue(min(value, 95))
+                QApplication.processEvents()
+
+        self.table_preview.setSortingEnabled(True)
+        self.table_preview.resizeColumnsToContents()
+
+    def filter_table_data(self):
+        """
+        Фильтрация строк правой таблицы по поисковому запросу.
+        """
+        if self.current_table_df is None or self.current_table_df.empty:
+            return
+
+        query = self.table_search_input.text().strip().lower()
+        if not query:
+            self._fill_table_preview(self.current_table_df)
+            return
+
+        mask = self.current_table_df.apply(
+            lambda row: row.astype(str).str.lower().str.contains(query, na=False).any(),
+            axis=1
+        )
+        filtered_df = self.current_table_df[mask]
+        self._fill_table_preview(filtered_df)
+
+    def copy_selected_table_cells(self):
+        """
+        Копирует выделенные ячейки правой таблицы в буфер обмена в TSV-формате.
+        """
+        selected = self.table_preview.selectedIndexes()
+        if not selected:
+            return
+
+        selected = sorted(selected, key=lambda x: (x.row(), x.column()))
+        row_map: Dict[int, Dict[int, str]] = {}
+        for idx in selected:
+            row = idx.row()
+            col = idx.column()
+            item = self.table_preview.item(row, col)
+            text = item.text() if item else ""
+            if row not in row_map:
+                row_map[row] = {}
+            row_map[row][col] = text
+
+        lines = []
+        for row in sorted(row_map.keys()):
+            cols = row_map[row]
+            min_col = min(cols.keys())
+            max_col = max(cols.keys())
+            line = [cols.get(col, "") for col in range(min_col, max_col + 1)]
+            lines.append("\t".join(line))
+
+        QApplication.clipboard().setText("\n".join(lines))
 
     def update_selection_label(self):
         """
@@ -179,6 +410,9 @@ class TablesTab:
         """
         Обновляет список таблиц на основе данных из XER-файла.
         """
+        # Блокируем сигналы на время заполнения, чтобы on_tree_item_changed
+        # не вызывался для каждой добавляемой строки
+        self.tree.blockSignals(True)
         self.tree.clear()
         self.checkboxes = {}
         self.selected_tables = set()
@@ -191,9 +425,7 @@ class TablesTab:
             item.setCheckState(0, Qt.Checked)
             self.checkboxes[table_name] = item
             self.selected_tables.add(table_name)
-
-        # Подключаем сигнал изменения состояния для всего дерева
-        self.tree.itemChanged.connect(self.on_tree_item_changed)
+        self.tree.blockSignals(False)
 
         # Обновляем статус
         self.update_selection_label()
@@ -207,6 +439,11 @@ class TablesTab:
         self.tree.clear()
         self.checkboxes = {}
         self.selected_tables = set()
+        self.current_table_df = pd.DataFrame()
+        self.table_search_input.clear()
+        self.table_preview.clear()
+        self.table_preview.setRowCount(0)
+        self.table_preview.setColumnCount(0)
         self.update_selection_label()
         self.status_label.setText("XER-файл не загружен. Выберите 'Файл → Открыть xer-файл'")
         self.status_label.setStyleSheet("color: blue;")
@@ -235,6 +472,14 @@ class WorksTab:
         # Кэш значений UDF по task_id для ускорения
         # {"task_id": {"udf_type_id": value, ...}, ...}
         self._udf_values_by_task: Dict[str, Dict[Any, Any]] = {}
+        # Активный фильтр работ
+        self.active_filter = None
+        # Полный набор данных TASK (без фильтра), дополненный UDF-колонками
+        self._full_task_df = None
+        # Множество task_id (str), отображаемых при активном фильтре (None - без фильтра)
+        self._visible_task_ids = None
+        # Множество wbs_id (str), которые нужно показывать при активном фильтре
+        self._visible_wbs_ids = None
         self.setup_ui()
 
     def setup_ui(self):
@@ -243,6 +488,37 @@ class WorksTab:
         """
         layout = QVBoxLayout(self.parent_widget)
         layout.setContentsMargins(10, 10, 10, 10)
+
+        # Панель поиска и фильтрации
+        search_layout = QHBoxLayout()
+        search_label = QLabel("Поиск по идентификатору (task_code):")
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Введите идентификатор работы...")
+        self.search_button = QPushButton("Найти")
+        self.search_button.clicked.connect(self.search_task_by_code)
+        self.search_input.returnPressed.connect(self.search_task_by_code)
+        search_layout.addWidget(search_label)
+        search_layout.addWidget(self.search_input)
+        search_layout.addWidget(self.search_button)
+        
+        # Кнопка фильтрации
+        self.filter_button = QPushButton("Фильтры")
+        self.filter_button.clicked.connect(self.open_filter_dialog)
+        search_layout.addWidget(self.filter_button)
+        
+        # Кнопка сброса фильтра
+        self.clear_filter_button = QPushButton("Сбросить фильтр")
+        self.clear_filter_button.clicked.connect(self.clear_filter)
+        self.clear_filter_button.setEnabled(False)
+        search_layout.addWidget(self.clear_filter_button)
+        
+        # Индикатор активного фильтра
+        self.filter_status_label = QLabel("")
+        self.filter_status_label.setStyleSheet("color: blue; font-weight: bold;")
+        search_layout.addWidget(self.filter_status_label)
+        
+        search_layout.addStretch()
+        layout.addLayout(search_layout)
         
         # Основной разделитель (вертикальный)
         main_splitter = QSplitter(Qt.Vertical)
@@ -264,6 +540,21 @@ class WorksTab:
         
         # Устанавливаем пропорции
         main_splitter.setSizes([400, 300])
+
+    def search_task_by_code(self):
+        """
+        Поиск и переход к задаче по идентификатору (task_code) во вкладке "Работы".
+        """
+        if not self.file_processor:
+            return
+
+        task_code = self.search_input.text().strip()
+        if not task_code:
+            return
+
+        found = self.navigate_to_task_by_code(task_code)
+        if not found:
+            self.search_input.selectAll()
 
     def _update_wbs_header(self):
         """
@@ -509,6 +800,24 @@ class WorksTab:
 
             print(f"Найдено корневых элементов: {len(root_items)}")
 
+            # При активном фильтре оставляем только отфильтрованные работы
+            # и узлы WBS, в ветках которых они находятся (вместе с родителями)
+            visible_wbs = None
+            if self._visible_task_ids is not None:
+                visible_wbs = set()
+                for wbs_key in list(tasks_by_wbs):
+                    tasks_by_wbs[wbs_key] = [
+                        t for t in tasks_by_wbs[wbs_key]
+                        if str(t.get('task_id', '')) in self._visible_task_ids
+                    ]
+                    if not tasks_by_wbs[wbs_key]:
+                        continue
+                    current = wbs_key
+                    while current in wbs_dict and current not in visible_wbs:
+                        visible_wbs.add(current)
+                        current = str(wbs_dict[current].get('parent_wbs_id', ''))
+            self._visible_wbs_ids = visible_wbs
+
             # Рекурсивно строим дерево
             for root_id in root_items:
                 self.add_wbs_node(None, root_id, wbs_dict, tasks_by_wbs)
@@ -516,6 +825,10 @@ class WorksTab:
             # Разворачиваем корневые элементы
             for i in range(self.wbs_tree.topLevelItemCount()):
                 self.wbs_tree.topLevelItem(i).setExpanded(True)
+
+            # При фильтре разворачиваем всё дерево: оно содержит только нужные ветки
+            if visible_wbs is not None:
+                self.wbs_tree.expandAll()
 
         except Exception as e:
             print(f"Ошибка при построении дерева WBS: {e}")
@@ -530,11 +843,15 @@ class WorksTab:
         if not wbs:
             return
 
+        # При активном фильтре пропускаем ветки без отфильтрованных работ
+        if self._visible_wbs_ids is not None and wbs_id not in self._visible_wbs_ids:
+            return
+
         # Получаем название WBS элемента
         wbs_name = wbs.get('wbs_name') or wbs.get('wbs_short_name') or f"WBS_{wbs_id}"
 
         # Добавляем сам WBS элемент
-        wbs_item = QTreeWidgetItem(parent_item)
+        wbs_item = SortableTreeWidgetItem(parent_item)
         wbs_item.setText(0, wbs_name)
         wbs_item.setData(0, Qt.UserRole, None)
 
@@ -566,7 +883,7 @@ class WorksTab:
             )
 
             # Добавляем задачу как дочерний элемент WBS
-            task_item = QTreeWidgetItem(wbs_item)
+            task_item = SortableTreeWidgetItem(wbs_item)
             task_item.setText(0, task_code)
             task_item.setText(1, task_id)
             task_item.setText(2, task_name)
@@ -905,7 +1222,7 @@ class WorksTab:
             print(f"Найдено {len(predecessors_df)} предшественников")
 
             for _, row in predecessors_df.iterrows():
-                item = QTreeWidgetItem(self.pred_tree)
+                item = SortableTreeWidgetItem(self.pred_tree)
                 item.setText(0, str(row.get('task_id', '')))
                 item.setText(1, str(row.get('task_code', '')))
                 item.setText(2, str(row.get('task_name', '')))
@@ -950,7 +1267,7 @@ class WorksTab:
             print(f"Найдено {len(successors_df)} последователей")
 
             for _, row in successors_df.iterrows():
-                item = QTreeWidgetItem(self.succ_tree)
+                item = SortableTreeWidgetItem(self.succ_tree)
                 item.setText(0, str(row.get('task_id', '')))
                 item.setText(1, str(row.get('task_code', '')))
                 item.setText(2, str(row.get('task_name', '')))
@@ -979,6 +1296,99 @@ class WorksTab:
             self.succ_status.setText("Последователи не найдены")
             self.succ_status.setStyleSheet("color: gray;")
 
+    def open_filter_dialog(self):
+        """
+        Открывает диалог настройки фильтров.
+        """
+        if not self.file_processor:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(self.parent_widget, "Внимание", "Сначала откройте XER-файл")
+            return
+        
+        from modules.filter_dialog import FilterDialog
+        
+        dialog = FilterDialog(self.parent_widget, self.file_processor, self.active_filter)
+        if dialog.exec() == QDialog.Accepted:
+            self.active_filter = dialog.get_filter_set()
+            self.apply_filter()
+    
+    def apply_filter(self):
+        """
+        Применяет активный фильтр к данным и перестраивает дерево.
+        """
+        if not self.active_filter or len(self.active_filter) == 0:
+            # Если фильтр пустой, сбрасываем
+            self.clear_filter()
+            return
+        
+        try:
+            # Сохраняем полный набор данных, если еще не сохранен
+            from modules.filters import load_udf_fields, add_udf_columns
+            load_udf_fields(self.file_processor)
+            base_df = self.file_processor.get_table_data("TASK")
+            used_fields = {c.field for c in self.active_filter.conditions}
+            # Исходная таблица TASK не меняется; UDF-колонки добавляются в копию
+            self._full_task_df = add_udf_columns(self.file_processor, base_df, used_fields)
+            
+            # Применяем фильтр
+            filtered_task_ids = self.active_filter.get_filtered_task_ids(self._full_task_df)
+            
+            if not filtered_task_ids:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.information(
+                    self.parent_widget,
+                    "Результат фильтрации",
+                    "Ни одна работа не соответствует условиям фильтра"
+                )
+                return
+            
+            # Временно заменяем данные TASK отфильтрованными
+            self._visible_task_ids = {str(tid) for tid in filtered_task_ids}
+            
+            # data3['TASK'] намеренно не подменяем: иначе сохранение XER и карточки теряют работы
+            
+            # Перестраиваем дерево
+            self.build_wbs_tree()
+            
+            # Обновляем статус фильтра и активируем кнопку сброса
+            self.filter_status_label.setText(f"Фильтр активен: {len(filtered_task_ids)} работ")
+            self.clear_filter_button.setEnabled(True)
+            
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(
+                self.parent_widget,
+                "Ошибка",
+                f"Ошибка при применении фильтра: {str(e)}"
+            )
+            print(f"Ошибка применения фильтра: {e}")
+            import traceback
+            traceback.print_exc()
+    
+    def clear_filter(self):
+        """
+        Сбрасывает фильтр и восстанавливает полный набор данных.
+        """
+        self._full_task_df = None
+        self._visible_task_ids = None
+        self._visible_wbs_ids = None
+        self.clear_filter_button.setEnabled(False)
+        
+        self.active_filter = None
+        self.filter_status_label.setText("")
+        
+        # Перестраиваем дерево
+        self.build_wbs_tree()
+
+    def get_filtered_task_ids(self):
+        """
+        Возвращает множество task_id (str) работ, прошедших активный фильтр,
+        или None, если фильтр не применен.
+        """
+        if self.active_filter is None or self._visible_task_ids is None:
+            return None
+        return set(self._visible_task_ids)
+
     def clear_data(self):
         """
         Очищает все данные вкладки и сбрасывает состояние.
@@ -986,6 +1396,11 @@ class WorksTab:
         self.wbs_tree.clear()
         self.clear_relationships()
         self.current_task_id = None
+        self._visible_task_ids = None
+        self._visible_wbs_ids = None
+        self.active_filter = None
+        self._full_task_df = None
+        self.filter_status_label.setText("")
 
 
 class TaskDetailsDialog(QDialog):
@@ -993,8 +1408,10 @@ class TaskDetailsDialog(QDialog):
     Диалоговое окно с карточкой операции.
 
     Отображает:
-    - Основную информацию из таблицы TASK
-    - Все пользовательские поля из таблиц UDFVALUE и UDFTYPE
+    - Основную информацию из таблицы TASK (вкладка "Основная информация")
+    - Все пользовательские поля из таблиц UDFVALUE и UDFTYPE (вкладка "Пользовательские поля")
+    
+    Все значения доступны для копирования через QLineEdit (read-only).
     """
 
     def __init__(self, parent, file_processor: "XerFile", task_id: str):
@@ -1003,7 +1420,7 @@ class TaskDetailsDialog(QDialog):
         self.task_id = task_id
 
         self.setWindowTitle(f"Карточка операции (task_id={task_id})")
-        self.resize(700, 500)
+        self.resize(800, 600)
 
         main_layout = QVBoxLayout(self)
 
@@ -1015,12 +1432,17 @@ class TaskDetailsDialog(QDialog):
         self.title_label.setFont(title_font)
         main_layout.addWidget(self.title_label)
 
-        # Основная информация
-        main_info_group = QGroupBox("Основная информация")
-        main_info_layout = QFormLayout(main_info_group)
-        main_layout.addWidget(main_info_group)
+        # Виджет вкладок
+        self.tab_widget = QTabWidget()
+        main_layout.addWidget(self.tab_widget)
 
-        # Поля, которые стараемся показать явно
+        # Вкладка 1: Основная информация
+        main_info_widget = QWidget()
+        main_info_layout = QFormLayout(main_info_widget)
+        main_info_layout.setContentsMargins(10, 10, 10, 10)
+        self.tab_widget.addTab(main_info_widget, "Основная информация")
+
+        # Поля основной информации (QLineEdit для копирования)
         self.field_widgets = {}
         for field in [
             "task_code",
@@ -1028,6 +1450,8 @@ class TaskDetailsDialog(QDialog):
             "status_code",
             "task_type",
             "wbs_id",
+            "target_drtn_hr_cnt",
+            "remain_drtn_hr_cnt",
             "target_start_date",
             "target_end_date",
             "early_start_date",
@@ -1036,25 +1460,46 @@ class TaskDetailsDialog(QDialog):
             "late_end_date",
             "act_start_date",
             "act_end_date",
+            "expect_end_date",
+            "cstr_type",
+            "cstr_date",
         ]:
-            label = QLabel("")
-            self.field_widgets[field] = label
-            main_info_layout.addRow(self._get_friendly_label(field) + ":", label)
+            line_edit = QLineEdit("")
+            line_edit.setReadOnly(True)
+            line_edit.setStyleSheet("QLineEdit { background-color: #f0f0f0; }")
+            self.field_widgets[field] = line_edit
+            main_info_layout.addRow(self._get_friendly_label(field) + ":", line_edit)
 
-        # Пользовательские поля
-        udf_group = QGroupBox("Пользовательские поля")
-        udf_layout = QVBoxLayout(udf_group)
-        self.udf_tree = QTreeWidget()
-        self.udf_tree.setHeaderLabels(["Поле", "Значение", "Тип", "ID типа"])
-        self.udf_tree.setColumnWidth(0, 250)
-        self.udf_tree.setColumnWidth(1, 200)
-        self.udf_tree.setColumnWidth(2, 150)
-        self.udf_tree.setColumnWidth(3, 80)
-        self.udf_tree.setRootIsDecorated(False)
-        # Включаем сортировку по заголовкам
-        self.udf_tree.setSortingEnabled(True)
-        udf_layout.addWidget(self.udf_tree)
-        main_layout.addWidget(udf_group)
+        # Вкладка 2: Пользовательские поля
+        udf_widget = QWidget()
+        udf_layout = QVBoxLayout(udf_widget)
+        udf_layout.setContentsMargins(10, 10, 10, 10)
+        self.tab_widget.addTab(udf_widget, "Пользовательские поля")
+
+        self.udf_table = QTableWidget()
+        self.udf_table.setColumnCount(4)
+        self.udf_table.setHorizontalHeaderLabels(["Поле", "Значение", "Тип", "ID типа"])
+        self.udf_table.setColumnWidth(0, 250)
+        self.udf_table.setColumnWidth(1, 250)
+        self.udf_table.setColumnWidth(2, 150)
+        self.udf_table.setColumnWidth(3, 80)
+        self.udf_table.horizontalHeader().setStretchLastSection(True)
+        self.udf_table.verticalHeader().setVisible(False)
+        self.udf_table.setSortingEnabled(True)
+        self.udf_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.udf_table.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.udf_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.udf_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.udf_table.customContextMenuRequested.connect(self._show_udf_context_menu)
+        udf_layout.addWidget(self.udf_table)
+
+        # Хоткей для копирования выделенных ячеек в таблице UDF
+        self.udf_copy_shortcut = QShortcut(QKeySequence("Ctrl+C"), self.udf_table)
+        self.udf_copy_shortcut.activated.connect(self._copy_udf_selection)
+
+        udf_hint = QLabel("Копирование: выделите ячейки и нажмите Ctrl+C, либо правая кнопка мыши → меню копирования")
+        udf_hint.setStyleSheet("color: gray;")
+        udf_layout.addWidget(udf_hint)
 
         # Кнопка закрытия
         button_layout = QHBoxLayout()
@@ -1084,6 +1529,11 @@ class TaskDetailsDialog(QDialog):
             "late_end_date": "Позднее окончание",
             "act_start_date": "Факт. начало",
             "act_end_date": "Факт. окончание",
+            "expect_end_date": "Ожидаемое окончание",
+            "cstr_type": "Тип ограничения",
+            "cstr_date": "Дата ограничения",
+            "target_drtn_hr_cnt": "Длительность плановая",
+            "remain_drtn_hr_cnt": "Длительность оставшаяся",
         }
         return mapping.get(field_name, field_name)
 
@@ -1107,6 +1557,113 @@ class TaskDetailsDialog(QDialog):
         except Exception:
             return date_str
 
+    @staticmethod
+    def _format_duration_hours(hours) -> str:
+        """
+        Форматирует длительность из часов в рабочие дни (8 ч = 1 д), например: "5 д (40 ч)".
+        """
+        if hours is None or pd.isna(hours) or str(hours).strip() == "":
+            return ""
+        try:
+            hours_f = float(hours)
+        except (ValueError, TypeError):
+            return str(hours)
+        days = hours_f / 8.0
+        days_text = str(int(days)) if days.is_integer() else f"{days:.1f}"
+        hours_text = str(int(hours_f)) if hours_f.is_integer() else f"{hours_f:.1f}"
+        return f"{days_text} д ({hours_text} ч)"
+
+    @staticmethod
+    def _get_constraint_name(cstr_type) -> str:
+        """
+        Возвращает читаемое название типа ограничения P6.
+        """
+        if cstr_type is None or pd.isna(cstr_type) or str(cstr_type).strip() == "":
+            return ""
+        mapping = {
+            "CS_MSO": "Начать в",
+            "CS_MSOA": "Начать не ранее",
+            "CS_MSOB": "Начать не позднее",
+            "CS_MEO": "Закончить в",
+            "CS_MEOA": "Закончить не ранее",
+            "CS_MEOB": "Закончить не позднее",
+            "CS_ALAP": "Как можно позже",
+            "CS_MANDSTART": "Обязательное начало",
+            "CS_MANDFIN": "Обязательное окончание",
+        }
+        code = str(cstr_type)
+        return mapping.get(code, code)
+
+    def _show_udf_context_menu(self, pos):
+        """
+        Контекстное меню таблицы пользовательских полей с вариантами копирования.
+        """
+        index = self.udf_table.indexAt(pos)
+        menu = QMenu(self.udf_table)
+
+        act_value = menu.addAction("Копировать значение")
+        act_value.setEnabled(index.isValid())
+        act_selection = menu.addAction("Копировать выделенное")
+        act_selection.setEnabled(bool(self.udf_table.selectedIndexes()))
+        act_rows = menu.addAction("Копировать строки целиком")
+        act_rows.setEnabled(bool(self.udf_table.selectedIndexes()))
+        menu.addSeparator()
+        act_all = menu.addAction("Копировать всю таблицу")
+        act_all.setEnabled(self.udf_table.rowCount() > 0)
+
+        chosen = menu.exec(self.udf_table.viewport().mapToGlobal(pos))
+        if chosen == act_value and index.isValid():
+            item = self.udf_table.item(index.row(), index.column())
+            QApplication.clipboard().setText(item.text() if item else "")
+        elif chosen == act_selection:
+            self._copy_udf_selection()
+        elif chosen == act_rows:
+            self._copy_udf_rows(selected_only=True)
+        elif chosen == act_all:
+            self._copy_udf_rows(selected_only=False)
+
+    def _copy_udf_rows(self, selected_only: bool = True):
+        """
+        Копирует строки таблицы пользовательских полей целиком (TSV).
+        selected_only=False копирует всю таблицу.
+        """
+        if selected_only:
+            rows = sorted({idx.row() for idx in self.udf_table.selectedIndexes()})
+        else:
+            rows = list(range(self.udf_table.rowCount()))
+        if not rows:
+            return
+        lines = []
+        for row in rows:
+            cells = []
+            for col in range(self.udf_table.columnCount()):
+                item = self.udf_table.item(row, col)
+                cells.append(item.text() if item else "")
+            lines.append("\t".join(cells))
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def _copy_udf_selection(self):
+        """
+        Копирует выделенные ячейки таблицы пользовательских полей в буфер обмена (TSV).
+        Если выделена одна ячейка, копируется только её значение.
+        """
+        selected = self.udf_table.selectedIndexes()
+        if not selected:
+            return
+
+        row_map: Dict[int, Dict[int, str]] = {}
+        for idx in selected:
+            item = self.udf_table.item(idx.row(), idx.column())
+            row_map.setdefault(idx.row(), {})[idx.column()] = item.text() if item else ""
+
+        lines = []
+        for row in sorted(row_map.keys()):
+            cols = row_map[row]
+            min_col, max_col = min(cols), max(cols)
+            lines.append("\t".join(cols.get(c, "") for c in range(min_col, max_col + 1)))
+
+        QApplication.clipboard().setText("\n".join(lines))
+
     def _load_data(self):
         """
         Загружает данные по операции и заполняет UI.
@@ -1127,8 +1684,14 @@ class TaskDetailsDialog(QDialog):
             # Заполняем основные поля
             for field, label in self.field_widgets.items():
                 value = task_row.get(field, "")
+                if value is None or pd.isna(value):
+                    value = ""
                 if field.endswith("_date") and value:
                     value = self._format_date(str(value))
+                elif field in ("target_drtn_hr_cnt", "remain_drtn_hr_cnt"):
+                    value = self._format_duration_hours(value)
+                elif field == "cstr_type":
+                    value = self._get_constraint_name(value)
                 if field == "status_code" and hasattr(self.file_processor, "data3"):
                     # Пытаемся использовать ту же функцию статусов, что и в WorksTab
                     # (но она там, поэтому здесь оставляем код статуса как есть)
@@ -1142,6 +1705,10 @@ class TaskDetailsDialog(QDialog):
 
                 # Все значения для данной операции
                 udf_for_task = udfvalue_df[udfvalue_df["fk_id"] == str(self.task_id)]
+
+                # На время заполнения сортировку отключаем, иначе строки перемешиваются
+                self.udf_table.setSortingEnabled(False)
+                self.udf_table.setRowCount(0)
 
                 for _, row in udf_for_task.iterrows():
                     udf_type_id = row.get("udf_type_id")
@@ -1174,11 +1741,12 @@ class TaskDetailsDialog(QDialog):
                             type_desc = str(type_row[cand])
                             break
 
-                    item = QTreeWidgetItem(self.udf_tree)
-                    item.setText(0, field_name)
-                    item.setText(1, value)
-                    item.setText(2, type_desc)
-                    item.setText(3, str(udf_type_id))
+                    row_idx = self.udf_table.rowCount()
+                    self.udf_table.insertRow(row_idx)
+                    for col_idx, text in enumerate([field_name, value, type_desc, str(udf_type_id)]):
+                        self.udf_table.setItem(row_idx, col_idx, QTableWidgetItem(text))
 
         except Exception as e:
             print(f"Ошибка при загрузке данных карточки операции: {e}")
+        finally:
+            self.udf_table.setSortingEnabled(True)
